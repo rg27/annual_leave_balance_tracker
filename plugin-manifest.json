@@ -1,0 +1,19 @@
+{
+  "locale": [
+    "en"
+  ],
+  "service": "PEOPLE",
+  "whiteListedDomains": [],
+  "modules": {
+    "widgets": [
+      {
+        "location": "people.form.relatedlist",
+        "name": "Zoho People Extension",
+        "url": "/app/widget.html",
+        "logo": ""
+      }
+    ]
+  },
+  "config": [],
+  "usedConnections": []
+}

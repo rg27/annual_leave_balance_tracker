@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Annual Leave</title>
+    <script src="https://static.zohocdn.com/zp5/widgets/zpwidgetsdk.min.js"></script>
+    <link rel="stylesheet" href="./css/index.css">
+  </head>
+  <body>
+    <div id="loader-overlay" class="hidden" role="status" aria-hidden="true">
+      <div class="loader-card">
+        <div class="spinner-wrap">
+          <div class="spinner-track"></div>
+          <div class="spinner-arc animate-spin"></div>
+        </div>
+        <p id="loader-text" class="loader-text">Loading...</p>
+      </div>
+    </div>
+
+    <main class="card" id="app">
+      <div class="card-accent-bar"></div>
+
+      <div class="card-head">
+        <h1 class="card-title">Annual Leave</h1>
+        <p id="user-greeting" class="greeting">Hello!</p>
+      </div>
+
+      <div id="notice" class="notice hidden" role="status"></div>
+
+      <div class="section-title"><span class="dot"></span><h2>Your balance</h2><span class="line"></span></div>
+      <div id="stats" class="stats"></div>
+
+      <div class="section-title"><span class="dot"></span><h2>Carry over to <span id="next-year">next year</span></h2><span class="line"></span></div>
+      <div id="carry" class="panel"></div>
+
+      <div class="section-title"><span class="dot"></span><h2>Projected balance by month</h2><span class="line"></span></div>
+      <div id="timeline" class="panel"></div>
+
+      <div class="section-title"><span class="dot"></span><h2>Planned annual leave</h2><span class="line"></span></div>
+      <ul id="planned-list" class="planned-list"></ul>
+
+      <p id="rule-note" class="rule-note"></p>
+
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" id="refresh-btn">
+          <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h5M20 20v-5h-5M5.6 15A8 8 0 0018.4 9M18.4 9L20 9M5.6 15L4 15"/></svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+    </main>
+
+    <script src="./js/app.js"></script>
+  </body>
+</html>
