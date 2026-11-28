@@ -1,225 +1,1018 @@
 /* ---------------------------------------------------------------
-   Annual Leave widget  (Zoho People)
-
-   1. Finds the logged-in employee (Erecno).
-   2. Reads the Annual Leave balance from the Leave "User Report" API.
-   3. Reads the planned (approved + pending) annual leave from today until 31 Dec
-      from the "Get Leave Record" API.
-   4. Projects the balance to 31 Dec using the company rule:
-        - 2 days are credited on the 1st of every month
-        - at most 10 days carry over to the next year
-   5. Shows: current balance, planned leave, estimated balance at 31 Dec,
-      carry over, days that will expire, a month-by-month chart and the planned list.
-
-   Needs a Zoho People Connection (see CONFIG.CONNECTION_NAME) with the scope
-   ZOHOPEOPLE.leave.READ  (add ZOHOPEOPLE.forms.READ for the employee lookup fallback).
+   Annual Leave widget (Zoho People)
 --------------------------------------------------------------- */
 const CONFIG = {
-    CONNECTION_NAME: "peoplecf_2",   // name of the Connection created in Zoho People > Developer Space
-    LEAVE_TYPE_RE: /annual/i,              // matches the leave type name, e.g. "Annual Leave"
-    ACCRUAL_PER_MONTH: 2,                  // days credited on the 1st of each month
-    CARRY_CAP: 10,                         // max days carried to next year
-    // true  = the balance from Zoho People is already reduced by booked (approved + pending) future leave.
-    // false = the balance does not include them, so planned leave is subtracted in the projection.
-    BALANCE_ALREADY_DEDUCTS_PLANNED: true,
-    EMPLOYEE_ERECNO_OVERRIDE: ""           // for testing only: force an employee record ID
+    CONNECTION_NAME: "peoplecf_2",
+    LEAVE_TYPE_RE: /annual/i,
+    CARRY_CAP: 10,
+    REPORT_DATE_FORMATS: ["dd/MM/yyyy", "dd-MMM-yyyy", "yyyy-MM-dd"],
+    V3_DATE_FORMATS: ["dd-MMM-yyyy", "dd/MM/yyyy", "yyyy-MM-dd"],
+    ADMIN_ROLE_RE: /admin/i,
+    MAX_EMPLOYEES: 1000,
+    CACHE_MINUTES: 5,
+    EMPLOYEE_ERECNO_OVERRIDE: ""
 };
 
+const WIDGET_VERSION = "v7";
+const BUILD = "build 6";
 const API_BASE = "https://people.zoho.com/people/api/v2/leavetracker";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-const $ = (id) => document.getElementById(id);
-const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const safeParse = (t) => { try { return JSON.parse(String(t).trim()); } catch (e) { return null; } };
-const fmt = (n) => (Math.round(n * 10) / 10).toString();
-const pad = (n) => String(n).padStart(2, "0");
-const toApiDate = (d) => `${pad(d.getDate())}-${MONTHS[d.getMonth()]}-${d.getFullYear()}`;
-function parseApiDate(s) {
-    const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(String(s).trim());
-    if (!m) return null;
-    return new Date(Number(m[3]), MONTHS.findIndex(x => x.toLowerCase() === m[2].toLowerCase()), Number(m[1]));
+const $ = id => document.getElementById(id);
+const escapeHtml = s => String(s).replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+);
+
+function quoteBigNumbers(text) {
+    let out = "", i = 0, inString = false;
+
+    while (i < text.length) {
+        const c = text[i];
+
+        if (inString) {
+            out += c;
+            if (c === "\\") {
+                out += text[i + 1] || "";
+                i += 2;
+                continue;
+            }
+            if (c === '"') inString = false;
+            i += 1;
+            continue;
+        }
+
+        if (c === '"') {
+            inString = true;
+            out += c;
+            i += 1;
+            continue;
+        }
+
+        if (c === "-" || (c >= "0" && c <= "9")) {
+            let j = i + 1;
+            while (j < text.length && /[0-9eE+\-.]/.test(text[j])) j += 1;
+            const token = text.slice(i, j);
+            out += /^\d{16,}$/.test(token) ? `"${token}"` : token;
+            i = j;
+            continue;
+        }
+
+        out += c;
+        i += 1;
+    }
+
+    return out;
+}
+
+const safeParse = text => {
+    const value = String(text).trim();
+    try {
+        return JSON.parse(quoteBigNumbers(value));
+    } catch (e) {
+        try {
+            return JSON.parse(value);
+        } catch (e2) {
+            return null;
+        }
+    }
+};
+
+const fmt = n => (Math.round(n * 10) / 10).toString();
+const pad = n => String(n).padStart(2, "0");
+const toApiDate = d => `${pad(d.getDate())}-${MONTHS[d.getMonth()]}-${d.getFullYear()}`;
+
+function formatDate(d, pattern) {
+    return pattern
+        .replace("yyyy", String(d.getFullYear()))
+        .replace("MMM", MONTHS[d.getMonth()])
+        .replace("MM", pad(d.getMonth() + 1))
+        .replace("dd", pad(d.getDate()));
+}
+
+const dateKey = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+function parseApiDate(value) {
+    if (value == null) return null;
+
+    let text = String(value).trim();
+    text = text.replace(/[T\s].*$/, "");
+
+    let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(text);
+    if (m) {
+        const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+        const date = new Date(y, mo - 1, d);
+        return date.getFullYear() === y &&
+               date.getMonth() === mo - 1 &&
+               date.getDate() === d ? date : null;
+    }
+
+    m = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(text);
+    if (m) {
+        const d = Number(m[1]);
+        const mo = MONTHS.findIndex(x => x.toLowerCase() === m[2].toLowerCase());
+        const y = Number(m[3]);
+        if (mo < 0) return null;
+
+        const date = new Date(y, mo, d);
+        return date.getFullYear() === y &&
+               date.getMonth() === mo &&
+               date.getDate() === d ? date : null;
+    }
+
+    m = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(text);
+    if (m) {
+        const d = Number(m[1]), mo = Number(m[2]), y = Number(m[3]);
+        const date = new Date(y, mo - 1, d);
+        return date.getFullYear() === y &&
+               date.getMonth() === mo - 1 &&
+               date.getDate() === d ? date : null;
+    }
+
+    return null;
 }
 
 const WARN_ICON = '<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>';
 const CHECK_ICON = '<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>';
 
 let isLoading = false;
+let v3Format = null;
+let reportFormat = null;
+const diag = {};
 
-/* ---------- Loader & toast ---------- */
 function showLoader(text = "Loading...") {
     $("loader-text").textContent = text;
-    const o = $("loader-overlay"); o.classList.remove("hidden"); o.setAttribute("aria-hidden", "false");
+    const overlay = $("loader-overlay");
+    overlay.classList.remove("hidden");
+    overlay.setAttribute("aria-hidden", "false");
 }
+
 function hideLoader() {
-    const o = $("loader-overlay"); o.classList.add("hidden"); o.setAttribute("aria-hidden", "true");
+    const overlay = $("loader-overlay");
+    overlay.classList.add("hidden");
+    overlay.setAttribute("aria-hidden", "true");
 }
-function showToast(message, type = "error", duration = 5000) {
+
+function showToast(message, type = "error", duration = 6000) {
     $("app-toast")?.remove();
+
     const toast = document.createElement("div");
-    toast.id = "app-toast"; toast.className = `toast ${type}`;
-    toast.innerHTML = `<div class="toast-progress" style="animation-duration:${duration}ms"></div><div class="toast-body"><div class="toast-icon-badge">${type === "success" ? CHECK_ICON : WARN_ICON}</div><div class="toast-content"><span class="toast-title">${type === "success" ? "Success" : "Action Required"}</span><span class="toast-text">${escapeHtml(message)}</span></div></div>`;
+    toast.id = "app-toast";
+    toast.className = `toast ${type}`;
+    toast.innerHTML =
+        `<div class="toast-progress" style="animation-duration:${duration}ms"></div>` +
+        `<div class="toast-body">` +
+            `<div class="toast-icon-badge">${type === "success" ? CHECK_ICON : WARN_ICON}</div>` +
+            `<div class="toast-content">` +
+                `<span class="toast-title">${type === "success" ? "Success" : "Action Required"}</span>` +
+                `<span class="toast-text">${escapeHtml(message)}</span>` +
+            `</div>` +
+        `</div>`;
+
     document.body.appendChild(toast);
     setTimeout(() => toast.remove(), duration);
 }
 
-/* ---------- Reading API answers ---------- */
-/* Answers can arrive as text or wrapped in other objects. Finds the first object that has the given key. */
 function findWithKey(node, key, depth = 0) {
     if (!node || depth > 6) return null;
-    if (typeof node === "string") { const p = safeParse(node); return p ? findWithKey(p, key, depth + 1) : null; }
-    if (Array.isArray(node)) { for (const i of node) { const r = findWithKey(i, key, depth + 1); if (r) return r; } return null; }
+
+    if (typeof node === "string") {
+        const parsed = safeParse(node);
+        return parsed ? findWithKey(parsed, key, depth + 1) : null;
+    }
+
+    if (Array.isArray(node)) {
+        for (const item of node) {
+            const result = findWithKey(item, key, depth + 1);
+            if (result) return result;
+        }
+        return null;
+    }
+
     if (typeof node === "object") {
         if (key in node) return node;
-        for (const v of Object.values(node)) { const r = findWithKey(v, key, depth + 1); if (r) return r; }
+        for (const value of Object.values(node)) {
+            const result = findWithKey(value, key, depth + 1);
+            if (result) return result;
+        }
     }
+
     return null;
 }
-/* Finds the first value whose key matches the pattern */
+
+function findValueByKey(node, re, depth = 0) {
+    if (!node || depth > 6) return null;
+
+    if (typeof node === "string") {
+        const parsed = safeParse(node);
+        return parsed ? findValueByKey(parsed, re, depth + 1) : null;
+    }
+
+    if (Array.isArray(node)) {
+        for (const item of node) {
+            const result = findValueByKey(item, re, depth + 1);
+            if (result) return result;
+        }
+        return null;
+    }
+
+    if (typeof node === "object") {
+        for (const [key, value] of Object.entries(node)) {
+            if (re.test(key) && value) return value;
+        }
+        for (const value of Object.values(node)) {
+            const result = findValueByKey(value, re, depth + 1);
+            if (result) return result;
+        }
+    }
+
+    return null;
+}
+
 function findByKey(node, re, depth = 0) {
     if (!node || typeof node !== "object" || depth > 5) return null;
-    for (const [k, v] of Object.entries(node)) {
-        if (re.test(k) && ["string", "number"].includes(typeof v) && String(v).trim()) return String(v).trim();
+
+    for (const [key, value] of Object.entries(node)) {
+        if (re.test(key) && ["string", "number"].includes(typeof value) && String(value).trim()) {
+            return String(value).trim();
+        }
     }
-    for (const v of Object.values(node)) { const r = findByKey(v, re, depth + 1); if (r) return r; }
+
+    for (const value of Object.values(node)) {
+        const result = findByKey(value, re, depth + 1);
+        if (result) return result;
+    }
+
     return null;
+}
+
+const snippet = x => {
+    try {
+        const text = typeof x === "string" ? x : JSON.stringify(x);
+
+        if (/<title>|<html/i.test(text)) {
+            const plain = text
+                .replace(/<style[\s\S]*?<\/style>/gi, " ")
+                .replace(/<[^>]+>/g, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+            return `HTML error page: ${plain}`.slice(0, 300);
+        }
+
+        return text.slice(0, 300);
+    } catch (e) {
+        return String(x).slice(0, 300);
+    }
+};
+
+const withQuery = (url, params) =>
+    url + (url.includes("?") ? "&" : "?") +
+    Object.entries(params)
+        .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+        .join("&");
+
+function normalize(value, depth = 0) {
+    if (depth > 4) return value;
+
+    if (typeof value === "string") {
+        const parsed = safeParse(value);
+        return parsed !== null && typeof parsed === "object"
+            ? normalize(parsed, depth + 1)
+            : value;
+    }
+
+    if (Array.isArray(value)) {
+        return value.length ? normalize(value[0], depth + 1) : null;
+    }
+
+    return value;
+}
+
+const callTimes = [];
+
+async function throttle() {
+    for (;;) {
+        const now = Date.now();
+
+        while (callTimes.length && now - callTimes[0] > 60000) {
+            callTimes.shift();
+        }
+
+        if (callTimes.length < 26) break;
+
+        const wait = 60000 - (now - callTimes[0]) + 50;
+        showLoader(`Waiting for the Zoho API limit (${Math.ceil(wait / 1000)}s)...`);
+        await new Promise(resolve => setTimeout(resolve, Math.min(wait, 1000)));
+    }
+
+    callTimes.push(Date.now());
 }
 
 async function callPeople(path, apiParams) {
-    const url = `${API_BASE}/${path}`;
-    console.log("=== CALLING:", url, "===", apiParams);
-    const res = await ZOHO.People.API.invokeUrl({
-        url, connectiondetails: CONFIG.CONNECTION_NAME, method: "GET", apiParams
-    });
-    console.log("=== RESULT FOR:", path, "===", JSON.stringify(res, null, 2));
-    return res;
+    await throttle();
+
+    const url = /^https?:/.test(path) ? path : `${API_BASE}/${path}`;
+    let response;
+
+    try {
+        const request = {
+            url,
+            connectiondetails: CONFIG.CONNECTION_NAME,
+            method: "GET"
+        };
+
+        if (apiParams && Object.keys(apiParams).length) {
+            request.apiParams = Object.fromEntries(
+                Object.entries(apiParams).map(([key, value]) => [key, String(value)])
+            );
+        }
+
+        response = await ZOHO.People.API.invokeUrl(request);
+    } catch (e) {
+        console.error("invokeUrl rejected:", e);
+        throw new Error(`The request to Zoho People failed: ${snippet(e?.message || e)}`);
+    }
+
+    return response;
 }
 
-/* ---------- Step 1: who is the employee ---------- */
+async function callReport(path, makeParams, isGood) {
+    const formats = reportFormat ? [reportFormat] : CONFIG.REPORT_DATE_FORMATS;
+    let response = null;
+
+    for (const format of formats) {
+        response = await callPeople(path, makeParams(format));
+
+        if (isGood(response)) {
+            reportFormat = format;
+            return response;
+        }
+
+        console.warn(`${path}: no usable answer with date format ${format}.`);
+    }
+
+    return response;
+}
+
 async function resolveEmployee() {
     let user = null;
-    try { user = await ZOHO.People.API.getCurrUserInfo(); console.log("Current user:", user); } catch (e) { console.warn("getCurrUserInfo failed:", e); }
 
-    const name = user ? findByKey(user, /^(name|full.?name|display.?name|first.?name)$/i) : null;
-    let erecno = CONFIG.EMPLOYEE_ERECNO_OVERRIDE || (user ? findByKey(user, /^(erecno|employee.?record.?id|zoho.?id|record.?id)$/i) : null);
-
-    // Fallback: the record the widget is opened on (custom button / related list on the employee form)
-    if (!erecno) {
-        try { const r = await ZOHO.People.API.getRecord(); if (r) erecno = String(r); } catch (e) { /* not supported on dashboard widgets */ }
+    try {
+        user = normalize(await ZOHO.People.API.getCurrUserInfo());
+    } catch (e) {
+        console.warn("getCurrUserInfo failed:", e);
     }
-    // Fallback: find the employee in the Employee form by email
-    if (!erecno && user) {
-        const email = findByKey(user, /^(email|email.?id|emailid|mail)$/i);
-        if (email) {
-            try {
-                const list = await ZOHO.People.API.getBulkRecords({ formName: "employee", startIndex: 0, limit: 200 });
-                const row = (Array.isArray(list) ? list : []).find(r => String(r.EmailID || r.Email || "").toLowerCase() === email.toLowerCase());
-                if (row) erecno = String(row.Zoho_ID || row.recordId || "");
-            } catch (e) { console.warn("Employee lookup failed:", e); }
+
+    const name = user
+        ? findByKey(user, /^(name|full.?name|display.?name|first.?name)$/i)
+        : null;
+
+    let erecno =
+        CONFIG.EMPLOYEE_ERECNO_OVERRIDE ||
+        (user
+            ? (
+                findByKey(user, /^(usererec|erecno|employee.?record.?id|zoho.?id|record.?id)$/i) ||
+                findByKey(user, /erec/i)
+            )
+            : null);
+
+    if (!erecno) {
+        try {
+            const record = await ZOHO.People.API.getRecord();
+            if (record) erecno = String(record);
+        } catch (e) {
+            // Not supported on web tabs.
         }
     }
-    if (!erecno) throw new Error("Your employee record could not be identified. Ask the admin to check the widget settings.");
-    return { erecno, name };
-}
 
-/* ---------- Step 2: balance ---------- */
-async function loadBalance(erecno) {
-    const res = await callPeople("reports/user", { employee: erecno });
-    const data = findWithKey(res, "leavetypes");
-    if (!data) throw new Error("The leave balance could not be read. Check the connection scope (ZOHOPEOPLE.leave.READ).");
-    const type = data.leavetypes.find(t => CONFIG.LEAVE_TYPE_RE.test(t.leavetypeName || ""));
-    if (!type) throw new Error("No annual leave type was found in your leave balance.");
-    return { id: String(type.leavetypeID), name: type.leavetypeName, available: Number(type.available) || 0, taken: Math.abs(Number(type.taken) || 0) };
-}
+    if (!erecno && user) {
+        const email = findByKey(
+            user,
+            /^(email|email.?id|emailid|mail|email.?address|email.?alias)$/i
+        );
 
-/* ---------- Step 3: planned leave (today until 31 Dec) ---------- */
-async function loadPlanned(leaveTypeId, today, yearEnd) {
-    const res = await callPeople("leaves/records", {
-        from: toApiDate(today), to: toApiDate(yearEnd), dateFormat: "dd-MMM-yyyy", limit: 200, startIndex: 0,
-        leavetype: JSON.stringify([leaveTypeId]),
-        approvalStatus: JSON.stringify(["APPROVED", "PENDING"])
-    });
-    const body = findWithKey(res, "records");
-    const records = body && body.records && typeof body.records === "object" ? Object.values(body.records) : [];
-    const startDay = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-
-    return records
-        .filter(r => CONFIG.LEAVE_TYPE_RE.test(r.Leavetype || ""))
-        .map(r => {
-            const days = Object.entries(r.Days || {})
-                .map(([d, v]) => ({ date: parseApiDate(d), count: Number(v.LeaveCount) || 0 }))
-                .filter(x => x.date && x.date >= startDay && x.date <= yearEnd);
-            return {
-                from: parseApiDate(r.From), to: parseApiDate(r.To),
-                status: /pending/i.test(r.ApprovalStatus || "") ? "pending" : "approved",
-                days, total: days.reduce((n, x) => n + x.count, 0)
-            };
-        })
-        .filter(r => r.total > 0 && r.from)
-        .sort((a, b) => a.from - b.from);
-}
-
-/* ---------- Step 4: projection ---------- */
-function project(balance, planned, today) {
-    const plannedTotal = planned.reduce((n, p) => n + p.total, 0);
-    const plannedByMonth = Array(12).fill(0);
-    planned.forEach(p => p.days.forEach(d => { plannedByMonth[d.date.getMonth()] += d.count; }));
-
-    // Balance before any planned leave is taken off
-    let running = balance.available + (CONFIG.BALANCE_ALREADY_DEDUCTS_PLANNED ? plannedTotal : 0);
-    const months = [];
-    for (let m = today.getMonth(); m <= 11; m++) {
-        const credit = m > today.getMonth() ? CONFIG.ACCRUAL_PER_MONTH : 0;   // credit arrives on the 1st
-        running += credit - plannedByMonth[m];
-        months.push({ month: m, balance: running, credit, planned: plannedByMonth[m] });
+        if (email) {
+            try {
+                const response = await callPeople(
+                    "https://people.zoho.com/people/api/forms/employee/getRecords",
+                    {
+                        searchColumn: "EMPLOYEEMAILALIAS",
+                        searchValue: email
+                    }
+                );
+                erecno = findByKey(response, /^(zoho.?id|erecno)$/i);
+            } catch (e) {
+                console.warn("Employee lookup by email failed:", e);
+            }
+        }
     }
-    const creditsLeft = (11 - today.getMonth()) * CONFIG.ACCRUAL_PER_MONTH;
-    const estimated = months[months.length - 1].balance;
-    const carry = Math.max(0, Math.min(estimated, CONFIG.CARRY_CAP));
-    const expiring = Math.max(0, estimated - CONFIG.CARRY_CAP);
+
+    if (!erecno) {
+        const keys = user && typeof user === "object"
+            ? Object.keys(user).slice(0, 12).join(", ")
+            : "none";
+        throw new Error(
+            `Your employee record could not be identified (${WIDGET_VERSION}; user info: ${typeof user}; keys: ${keys}).`
+        );
+    }
+
     return {
-        plannedTotal,
-        approved: planned.filter(p => p.status === "approved").reduce((n, p) => n + p.total, 0),
-        pending: planned.filter(p => p.status === "pending").reduce((n, p) => n + p.total, 0),
-        creditsLeft, creditCount: 11 - today.getMonth(), months, estimated, carry, expiring
+        erecno: String(erecno),
+        name: name || "",
+        roleName: user ? (findByKey(user, /^role.?name$/i) || "") : "",
+        locId: user ? (findByKey(user, /^loc.?id$/i) || "") : ""
     };
 }
 
-/* ---------- Rendering ---------- */
-function renderNotice(p, year) {
-    const n = $("notice");
-    n.classList.remove("hidden", "warn", "ok", "error");
+async function loadBalanceAt(erecno, date) {
+    const isGood = response =>
+        Array.isArray(findValueByKey(response, /^leave.?types$/i));
+
+    const response = await callReport(
+        "reports/user",
+        format => ({
+            employee: erecno,
+            to: formatDate(date, format)
+        }),
+        isGood
+    );
+
+    const list = findValueByKey(response, /^leave.?types$/i);
+
+    if (!Array.isArray(list)) {
+        throw new Error(`The leave balance could not be read. Zoho answered: ${snippet(response)}`);
+    }
+
+    const type = list.find(item =>
+        CONFIG.LEAVE_TYPE_RE.test(item.leavetypeName || "")
+    );
+
+    if (!type) {
+        throw new Error(
+            `No annual leave type was found. Your leave types are: ${list.map(item => item.leavetypeName).join(", ")}`
+        );
+    }
+
+    return {
+        name: type.leavetypeName,
+        available: Number(type.available) || 0,
+        taken: Math.abs(Number(type.taken) || 0)
+    };
+}
+
+const V3 = "https://people.zoho.com/people/api/v3/leave-tracker/";
+let v3Brackets = null;
+let employeeFilterRefused = false;
+let allRowsCache = null;
+
+async function callV3(path, makeParams, styles = ["plain"]) {
+    const order = [
+        ...new Set([
+            styles.includes(v3Brackets) ? v3Brackets : null,
+            ...styles
+        ].filter(Boolean))
+    ];
+
+    const formats = [...new Set([v3Format, ...CONFIG.V3_DATE_FORMATS].filter(Boolean))];
+    diag.attempts = diag.attempts || [];
+
+    let response = null;
+
+    for (const style of order) {
+        for (const format of formats) {
+            const params = makeParams(format);
+            const sent = style === "encoded"
+                ? Object.fromEntries(
+                    Object.entries(params).map(([key, value]) => [key, encodeURIComponent(value)])
+                )
+                : params;
+
+            response = await callPeople(V3 + path, sent);
+
+            const body = findWithKey(response, "data");
+            const ok = !!(body && Array.isArray(body.data));
+
+            diag.attempts.push(
+                `${path} | ${style} | ${format} -> ${
+                    ok ? `ok, ${body.data.length} rows` : snippet(response)
+                }`
+            );
+
+            if (ok) {
+                v3Format = format;
+                if (styles.length > 1) v3Brackets = style;
+                return body.data;
+            }
+
+            if (
+                /<title>|<html|REQUIRED_FIELD_MISSING/i.test(
+                    typeof response === "string" ? response : JSON.stringify(response)
+                )
+            ) {
+                break;
+            }
+        }
+    }
+
+    throw new Error(`Zoho answered: ${snippet(response)}`);
+}
+
+async function allPages(makeParams, styles) {
+    const all = [];
+    const seen = new Set();
+    let offset = 1;
+
+    for (let guard = 0; guard < 60; guard += 1) {
+        const page = await callV3(
+            "leaves",
+            format => ({ ...makeParams(format), offset, limit: 100 }),
+            styles
+        );
+
+        const fresh = page.filter(row => {
+            const key = row.leave_id !== undefined
+                ? String(row.leave_id)
+                : JSON.stringify([
+                    row.employee,
+                    row.from_date,
+                    row.to_date,
+                    row.leave_type
+                ]);
+
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        });
+
+        all.push(...fresh);
+        if (!page.length || !fresh.length) break;
+        offset += page.length;
+    }
+
+    return all;
+}
+
+async function v2Rows(dataSelect, yearStart, yearEnd) {
+    const out = [];
+
+    for (let start = 0; start < 2000; start += 200) {
+        const response = await callPeople("leaves/records", {
+            from: toApiDate(yearStart),
+            to: toApiDate(yearEnd),
+            dateFormat: "dd-MMM-yyyy",
+            startIndex: start,
+            limit: 200,
+            ...(dataSelect ? { dataSelect } : {})
+        });
+
+        const body = findWithKey(response, "records");
+
+        if (!body || !body.records || typeof body.records !== "object") {
+            diag.attempts.push(`v2 leaves/records -> ${snippet(response)}`);
+            if (!out.length) throw new Error(`Zoho answered: ${snippet(response)}`);
+            break;
+        }
+
+        const page = Object.values(body.records);
+
+        diag.attempts.push(
+            `v2 leaves/records (start ${start}${dataSelect ? `, ${dataSelect}` : ", own leave"}) -> ok, ${page.length} rows`
+        );
+
+        page.forEach(row => {
+            out.push({
+                from_date: row.From,
+                to_date: row.To,
+                leave_type: { name: row.Leavetype },
+                approval_status: row.ApprovalStatus,
+                days: Object.fromEntries(
+                    Object.entries(row.Days || {}).map(([date, value]) => [
+                        date,
+                        { leave_count: value.LeaveCount }
+                    ])
+                ),
+                employee: {
+                    zoho_id: String(row["Employee.ID"] === undefined ? "" : row["Employee.ID"]),
+                    name: row.Employee
+                }
+            });
+        });
+
+        if (page.length < 200) break;
+    }
+
+    return out;
+}
+
+async function fetchLeaveRows(erecno, yearStart, yearEnd) {
+    const base = format => ({
+        from_date: formatDate(yearStart, format),
+        to_date: formatDate(yearEnd, format),
+        approval_status: "ALL"
+    });
+
+    const isOwn = !!me && String(erecno) === String(me.erecno);
+    const admin = CONFIG.ADMIN_ROLE_RE.test((me && me.roleName) || "");
+
+    const only = rows => {
+        const byId = rows.filter(row =>
+            row.employee && String(row.employee.zoho_id) === String(erecno)
+        );
+
+        if (byId.length || !rows.length) {
+            diag.attempts.push(
+                `${rows.length} leave requests loaded, ${byId.length} belong to this employee (matched by ID)`
+            );
+            return byId;
+        }
+
+        const targetName = nameOf(erecno).trim().toLowerCase();
+        const byName = rows.filter(row =>
+            row.employee &&
+            String(row.employee.name || "").trim().toLowerCase() === targetName
+        );
+
+        diag.attempts.push(
+            `${rows.length} leave requests loaded, none matched by ID, ${byName.length} matched by name "${nameOf(erecno)}"`
+        );
+        return byName;
+    };
+
+    if (isOwn && admin) {
+        try {
+            const rows = await allPages(format => ({
+                ...base(format),
+                data_select: "ALL"
+            }));
+
+            const ownRows = only(rows);
+            if (ownRows.length) return ownRows;
+
+            diag.attempts.push(
+                "Admin ALL list returned no rows matched to the logged-in employee; trying MINE."
+            );
+        } catch (error) {
+            console.warn("Admin ALL request failed for own leave; trying MINE:", error);
+        }
+
+        try {
+            return await allPages(format => ({
+                ...base(format),
+                data_select: "MINE"
+            }));
+        } catch (error) {
+            console.warn("MINE request failed for admin self-view:", error);
+            return v2Rows(null, yearStart, yearEnd);
+        }
+    }
+
+    if (isOwn) {
+        try {
+            return await allPages(format => ({
+                ...base(format),
+                data_select: "MINE"
+            }));
+        } catch (error) {
+            console.warn("MINE request failed; trying the older leave records API:", error);
+            return v2Rows(null, yearStart, yearEnd);
+        }
+    }
+
+    if (!employeeFilterRefused) {
+        try {
+            const rows = await allPages(
+                format => ({
+                    ...base(format),
+                    employee_zoho_ids: `[${erecno}]`
+                }),
+                ["encoded", "plain"]
+            );
+            return only(rows);
+        } catch (error) {
+            employeeFilterRefused = true;
+            console.warn("Employee filter was refused; loading the permitted employee list:", error);
+        }
+    }
+
+    try {
+        if (
+            !allRowsCache ||
+            Date.now() - allRowsCache.t > CONFIG.CACHE_MINUTES * 60000 ||
+            allRowsCache.year !== yearStart.getFullYear()
+        ) {
+            allRowsCache = {
+                t: Date.now(),
+                year: yearStart.getFullYear(),
+                rows: await allPages(format => ({
+                    ...base(format),
+                    data_select: admin ? "ALL" : "SUBORDINATES"
+                }))
+            };
+        }
+
+        return only(allRowsCache.rows);
+    } catch (error) {
+        console.warn("v3 list failed; trying the older leave records API:", error);
+        return only(await v2Rows(admin ? "ALL" : "SUB", yearStart, yearEnd));
+    }
+}
+
+async function loadHolidays(locId, yearStart, yearEnd) {
+    const rows = await callV3(
+        "holidays",
+        format => ({
+            from_date: formatDate(yearStart, format),
+            to_date: formatDate(yearEnd, format),
+            offset: 1,
+            limit: 100
+        })
+    );
+
+    const map = new Map();
+
+    rows.forEach(holiday => {
+        if (Number(holiday.is_restricted_holiday)) return;
+
+        const locations =
+            (holiday.applicability && holiday.applicability.locations) || [];
+
+        if (
+            locId &&
+            locations.length &&
+            !locations.some(location => String(location.id) === String(locId))
+        ) {
+            return;
+        }
+
+        Object.entries(holiday.days || {}).forEach(([date, value]) => {
+            const dt = parseApiDate(date);
+            if (dt) {
+                map.set(
+                    dateKey(dt),
+                    Math.max(
+                        map.get(dateKey(dt)) || 0,
+                        Number(value.holiday_count) || 0
+                    )
+                );
+            }
+        });
+    });
+
+    diag.holidays =
+        `${rows.length} received, ${map.size} holiday days apply ` +
+        `(location ${locId || "unknown, all holidays used"})`;
+
+    return map;
+}
+
+async function loadPlanned(erecno, locId, today, yearEnd) {
+    const yearStart = new Date(today.getFullYear(), 0, 1);
+    const startDay = new Date(
+        today.getFullYear(),
+        today.getMonth(),
+        today.getDate()
+    );
+
+    let rows;
+
+    try {
+        rows = await fetchLeaveRows(erecno, yearStart, yearEnd);
+    } catch (error) {
+        diag.records = `failed. ${error.message}`;
+
+        if (meIsAdmin) {
+            try {
+                const components = await ZOHO.People.API.getFormComponents({
+                    formName: "leave"
+                });
+
+                diag.leaveForm =
+                    `fields of the leave form: ${
+                        Array.isArray(components)
+                            ? components.map(component => component.labelname).join(", ")
+                            : snippet(components)
+                    }`;
+            } catch (formError) {
+                diag.leaveForm =
+                    `could not be read: ${snippet((formError && formError.message) || formError)}`;
+            }
+        }
+
+        throw error;
+    }
+
+    const getTypeName = row => {
+        const value =
+            row.leave_type ??
+            row.leaveType ??
+            row.leave_type_name ??
+            row.Leavetype;
+
+        if (typeof value === "object" && value !== null) {
+            return String(value.name ?? value.label ?? value.value ?? "");
+        }
+
+        return String(value || "");
+    };
+
+    const getStatus = row => {
+        const value =
+            row.approval_status ??
+            row.approvalStatus ??
+            row.status ??
+            row.ApprovalStatus;
+
+        if (typeof value === "object" && value !== null) {
+            return String(value.name ?? value.label ?? value.value ?? "");
+        }
+
+        return String(value || "");
+    };
+
+    const getDate = (row, keys) => {
+        for (const key of keys) {
+            if (row[key] !== undefined && row[key] !== null) {
+                const date = parseApiDate(row[key]);
+                if (date) return date;
+            }
+        }
+        return null;
+    };
+
+    const annual = rows.filter(row =>
+        CONFIG.LEAVE_TYPE_RE.test(getTypeName(row))
+    );
+
+    const active = annual.filter(row => {
+        const status = getStatus(row);
+        return /approved|pending/i.test(status) &&
+               !/cancel|reject/i.test(status);
+    });
+
+    diag.records =
+        `${rows.length} received, ${annual.length} annual leave, ` +
+        `${active.length} approved or pending`;
+
+    const needHolidays = active.some(row => {
+        const to = getDate(row, ["to_date", "toDate", "end_date", "endDate", "To"]);
+        return !!to && to >= startDay;
+    });
+
+    let holidays = new Map();
+
+    if (needHolidays) {
+        try {
+            holidays = await loadHolidays(locId, yearStart, yearEnd);
+        } catch (error) {
+            console.warn("Holidays could not be loaded:", error);
+            diag.holidays =
+                `failed, so no holidays were taken off. ${error.message}`;
+        }
+    }
+
+    const list = active
+        .map(row => {
+            const from = getDate(row, [
+                "from_date", "fromDate", "start_date", "startDate", "From"
+            ]);
+            const to = getDate(row, [
+                "to_date", "toDate", "end_date", "endDate", "To"
+            ]);
+
+            let left = 0, total = 0, skipped = 0;
+
+            const rawDays =
+                row.days ??
+                row.leave_days ??
+                row.leaveDays ??
+                row.Days;
+
+            if (rawDays && typeof rawDays === "object") {
+                for (const [dateText, value] of Object.entries(rawDays)) {
+                    const date = parseApiDate(dateText);
+
+                    if (!date || date < yearStart || date > yearEnd) continue;
+
+                    const count =
+                        Number(
+                            value?.leave_count ??
+                            value?.LeaveCount ??
+                            value?.count ??
+                            value
+                        ) || 0;
+
+                    const holiday = holidays.get(dateKey(date)) || 0;
+                    const effective = Math.max(0, count - holiday);
+
+                    total += effective;
+
+                    if (date >= startDay) {
+                        left += effective;
+                        if (count > 0 && holiday > 0) skipped += 1;
+                    }
+                }
+            }
+
+            const status = /pending/i.test(getStatus(row))
+                ? "pending"
+                : "approved";
+
+            return {
+                from,
+                to,
+                left,
+                total,
+                skipped,
+                status,
+                started: !!from && from < startDay
+            };
+        })
+        .filter(request =>
+            request.from &&
+            request.to &&
+            request.to >= startDay &&
+            request.from <= yearEnd
+        )
+        .sort((a, b) => a.from - b.from);
+
+    diag.records += `, ${list.length} current or upcoming this year`;
+    return list;
+}
+
+function project(months, planned) {
+    const estimated = months[months.length - 1].balance;
+
+    const totalForStatus = status =>
+        planned
+            .filter(item => item.status === status)
+            .reduce((total, item) => total + item.left, 0);
+
+    return {
+        plannedTotal: planned.reduce(
+            (total, item) => total + item.left,
+            0
+        ),
+        approvedTotal: totalForStatus("approved"),
+        pendingTotal: totalForStatus("pending"),
+        plannedNote: "Days still ahead this year, holidays excluded",
+        months,
+        estimated,
+        carry: Math.max(0, Math.min(estimated, CONFIG.CARRY_CAP)),
+        expiring: Math.max(0, estimated - CONFIG.CARRY_CAP)
+    };
+}
+
+function renderNotice(p, year, who = "Your") {
+    const notice = $("notice");
+    notice.classList.remove("hidden", "warn", "ok", "error");
+
     if (p.expiring > 0) {
-        n.classList.add("warn");
-        n.innerHTML = `${WARN_ICON}<span>${fmt(p.expiring)} ${p.expiring === 1 ? "day" : "days"} will expire on 31 Dec ${year}. Only ${CONFIG.CARRY_CAP} days carry over, so plan at least ${fmt(p.expiring)} more ${p.expiring === 1 ? "day" : "days"} before the year ends to keep them.</span>`;
+        notice.classList.add("warn");
+        notice.innerHTML =
+            `${WARN_ICON}<span>${fmt(p.expiring)} ${p.expiring === 1 ? "day" : "days"} ` +
+            `will expire on 31 Dec ${year}. Only ${CONFIG.CARRY_CAP} days carry over, ` +
+            `so plan at least ${fmt(p.expiring)} more ${p.expiring === 1 ? "day" : "days"} ` +
+            `before the year ends to keep them.</span>`;
     } else if (p.estimated < 0) {
-        n.classList.add("error");
-        n.innerHTML = `${WARN_ICON}<span>Your planned leave is more than your projected balance. You are short by ${fmt(-p.estimated)} ${-p.estimated === 1 ? "day" : "days"} on 31 Dec.</span>`;
+        notice.classList.add("error");
+        notice.innerHTML =
+            `${WARN_ICON}<span>${who} projected balance on 31 Dec is ${fmt(p.estimated)} days.</span>`;
     } else {
-        n.classList.add("ok");
-        n.innerHTML = `${CHECK_ICON}<span>All ${fmt(p.carry)} ${p.carry === 1 ? "day" : "days"} will carry over to ${year + 1}. You can still take up to ${fmt(Math.max(0, CONFIG.CARRY_CAP - p.estimated))} more days off than planned without losing any.</span>`;
+        notice.classList.add("ok");
+        notice.innerHTML =
+            `${CHECK_ICON}<span>All ${fmt(p.carry)} ${p.carry === 1 ? "day" : "days"} ` +
+            `will carry over to ${year + 1}.</span>`;
     }
 }
 
 function renderStats(b, p, year) {
-    const tile = (cls, label, value, sub) => `<div class="stat ${cls}"><p class="stat-label">${label}</p><p class="stat-value">${value}<small>days</small></p><p class="stat-sub">${sub}</p></div>`;
+    const tile = (cls, label, value, sub) =>
+        `<div class="stat ${cls}"><p class="stat-label">${label}</p>` +
+        `<p class="stat-value">${value}<small>days</small></p>` +
+        `<p class="stat-sub">${sub}</p></div>`;
+
     $("stats").innerHTML =
-        tile("", "Current balance", fmt(b.available), `Taken this year: ${fmt(b.taken)}`) +
-        tile("", "Planned leave", fmt(p.plannedTotal), `${fmt(p.approved)} approved · ${fmt(p.pending)} pending`) +
-        tile("", `Estimated on 31 Dec`, fmt(p.estimated), p.creditsLeft > 0 ? `Includes ${fmt(p.creditsLeft)} days still to be credited (${p.creditCount} × ${CONFIG.ACCRUAL_PER_MONTH})` : "No more credits this year") +
+        tile("", "Current balance", fmt(b.available), "As of today") +
+        tile(
+            "",
+            "Planned leave",
+            fmt(p.plannedTotal),
+            `${fmt(p.approvedTotal)} approved · ${fmt(p.pendingTotal)} pending`
+        ) +
+        tile("", "Estimated on 31 Dec", fmt(p.estimated), "") +
         tile("hero", `Carry over to ${year + 1}`, fmt(p.carry), `Maximum ${CONFIG.CARRY_CAP} days`);
 }
-
 function renderCarry(p) {
     const scale = Math.max(p.estimated, CONFIG.CARRY_CAP, 1);
     const capPct = (CONFIG.CARRY_CAP / scale) * 100;
-    const carriedPct = (p.carry / scale) * 100;
-    const lostPct = (p.expiring / scale) * 100;
+
     $("carry").innerHTML = `
         <div class="meter-wrap">
-            <div class="cap-mark ${capPct > 80 ? "flip" : ""}" style="left:${capPct}%"><span>Limit ${CONFIG.CARRY_CAP}</span></div>
+            <div class="cap-mark ${capPct > 80 ? "flip" : ""}" style="left:${capPct}%">
+                <span>Limit ${CONFIG.CARRY_CAP}</span>
+            </div>
             <div class="meter" role="img" aria-label="${fmt(p.carry)} days carried, ${fmt(p.expiring)} days expiring">
-                <div class="carried" style="width:${carriedPct}%"></div>
-                <div class="lost" style="width:${lostPct}%"></div>
+                <div class="carried" style="width:${(p.carry / scale) * 100}%"></div>
+                <div class="lost" style="width:${(p.expiring / scale) * 100}%"></div>
             </div>
         </div>
         <div class="legend">
@@ -230,76 +1023,514 @@ function renderCarry(p) {
 }
 
 function renderTimeline(p) {
-    const max = Math.max(...p.months.map(m => m.balance), CONFIG.CARRY_CAP, 1) * 1.1;
-    const capBottom = (CONFIG.CARRY_CAP / max) * 100;
+    const max =
+        Math.max(
+            ...p.months.map(m => m.balance),
+            CONFIG.CARRY_CAP,
+            1
+        ) * 1.1;
+
     const last = p.months.length - 1;
+
     const cols = p.months.map((m, i) => {
         const h = Math.max(0, m.balance) / max * 100;
-        return `<div class="col ${i === last ? "last" : ""} ${m.balance < 0 ? "neg" : ""}"><span class="col-val">${fmt(m.balance)}</span><div class="col-bar" style="height:${h}%"></div></div>`;
+
+        return `<div class="col ${i === last ? "last" : ""} ${m.balance < 0 ? "neg" : ""}"
+                    ${i === last ? 'aria-label="December year-end balance"' : ""}>
+            <span class="col-val">${fmt(m.balance)}</span>
+            <div class="col-bar" style="height:${h}%"></div>
+        </div>`;
     }).join("");
-    const axis = p.months.map((m, i) => {
-        const bits = [];
-        if (m.credit) bits.push(`<span class="plus">+${fmt(m.credit)}</span>`);
-        if (m.planned) bits.push(`<span class="minus">−${fmt(m.planned)}</span>`);
-        return `<div class="${i === last ? "last" : ""}"><span class="tag">${MONTHS[m.month]}</span>${bits.join(" ")}</div>`;
-    }).join("");
+
+    const axis = p.months.map((m, i) =>
+        `<div class="${i === last ? "last" : ""}">
+            <span class="tag">${i === last ? "31 Dec" : MONTHS[m.month]}</span>
+        </div>`
+    ).join("");
+
+    const now = new Date();
+    const nextCredit = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    const nextCreditLabel = nextCredit.toLocaleDateString(undefined, {
+        day: "numeric",
+        month: "short",
+        year: "numeric"
+    });
+
+
     $("timeline").innerHTML = `
-        <div class="chart"><div class="chart-cap" style="bottom:${capBottom}%"><span>Carry limit ${CONFIG.CARRY_CAP}</span></div>${cols}</div>
+        <div class="chart">
+            <div class="chart-cap" style="bottom:${(CONFIG.CARRY_CAP / max) * 100}%">
+                <span>Carry limit ${CONFIG.CARRY_CAP}</span>
+            </div>
+            ${cols}
+        </div>
         <div class="axis">${axis}</div>
-        <div class="legend"><span>Balance at the end of each month, after the 1st-of-month credit (<b>+</b>) and planned leave (<b>−</b>).</span></div>`;
+        <div class="legend">
+            <span>Balance at the end of each month.</span>
+        </div>
+        <div class="accrual-note">
+            <span class="accrual-plus">+2</span>
+            <span>Monthly credit. Next credit: ${nextCreditLabel}.</span>
+        </div>`;
 }
 
-function renderPlanned(planned, year) {
+function renderPlanned(planned, year, leaveError = "") {
     const list = $("planned-list");
-    if (!planned.length) {
-        list.innerHTML = `<li class="empty">No annual leave planned for the rest of ${year}.</li>`;
+
+    if (leaveError) {
+        const who = me && viewing !== me.erecno
+            ? `Leave requests for ${nameOf(viewing)}`
+            : "Your leave requests";
+
+        list.innerHTML =
+            `<li class="empty error">${escapeHtml(
+                `${who} could not be loaded. ${
+                    meIsAdmin ? leaveError : "Please refresh, or ask your admin."
+                }`
+            )}</li>`;
         return;
     }
-    list.innerHTML = planned.map(p => {
-        const sameDay = p.from.getTime() === p.to.getTime();
-        const range = sameDay ? `${p.from.getDate()} ${MONTHS[p.from.getMonth()]}` : `${p.from.getDate()} ${MONTHS[p.from.getMonth()]} to ${p.to.getDate()} ${MONTHS[p.to.getMonth()]}`;
-        return `<li class="planned-item ${p.status}">
-            <div class="date-badge"><b>${p.from.getDate()}</b><span>${MONTHS[p.from.getMonth()]}</span></div>
-            <div class="planned-info"><p class="planned-name">${range}</p><p class="planned-meta">${fmt(p.total)} ${p.total === 1 ? "day" : "days"}</p></div>
-            <span class="pill ${p.status}">${p.status === "pending" ? "Pending approval" : "Approved"}</span>
-        </li>`;
+
+    if (!planned.length) {
+        list.innerHTML = `<li class="empty">No current or upcoming annual leave in ${year}.</li>`;
+        return;
+    }
+
+    const day = d => `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+    const plural = (n, word) => `${fmt(n)} ${word}${n === 1 ? "" : "s"}`;
+
+    list.innerHTML = planned.map(request => {
+        const same = request.from.getTime() === request.to.getTime();
+
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        const startDate = new Date(request.from);
+        startDate.setHours(0, 0, 0, 0);
+
+        const daysUntilStart = Math.max(
+            0,
+            Math.ceil((startDate - today) / 86400000)
+        );
+
+        const meta =
+            (request.started
+                ? `In progress · ${plural(request.left, "day")} left`
+                : `Upcoming · starts in ${plural(daysUntilStart, "day")} · ${plural(request.total, "day")}`) +
+            (request.skipped
+                ? ` · ${plural(request.skipped, "holiday")} not counted`
+                : "");
+
+        return `
+            <li class="planned-item ${request.status}">
+                <div class="date-badge">
+                    <b>${request.from.getDate()}</b>
+                    <span>${MONTHS[request.from.getMonth()]}</span>
+                </div>
+                <div class="planned-info">
+                    <p class="planned-name">${
+                        same
+                            ? day(request.from)
+                            : `${day(request.from)} to ${day(request.to)}`
+                    }</p>
+                    <p class="planned-meta">${meta}</p>
+                </div>
+                <span class="pill ${request.status}">
+                    ${request.status === "pending" ? "Pending approval" : "Approved"}
+                </span>
+            </li>`;
     }).join("");
 }
 
 function renderRule() {
     $("rule-note").textContent =
-        `Estimate based on ${CONFIG.ACCRUAL_PER_MONTH} days credited on the 1st of every month and a carry-over limit of ${CONFIG.CARRY_CAP} days. ` +
-        `It updates when a leave request is approved, rejected or cancelled.`;
+        `Balances come from Zoho People and update when a leave request is approved, ` +
+        `rejected or cancelled. Up to ${CONFIG.CARRY_CAP} days carry over to the next year. ` +
+        `(${WIDGET_VERSION}, ${BUILD})`;
+}
+
+/* ---------- Employee picker and access ---------- */
+const EMPLOYEE_FORM_URL =
+    "https://people.zoho.com/people/api/forms/employee/getRecords";
+
+let me = null;
+let people = [];
+let accessLevel = "employee";
+let viewing = null;
+let meIsAdmin = false;
+let peopleProblem = "";
+let lastEmpRes = null;
+let diagPeople = "";
+
+const INACTIVE_RE =
+    /terminat|resign|inactive|absconded|deceased|exited|retired|ex.?employee/i;
+
+const cache = new Map();
+
+const pick = (record, re) => {
+    for (const [key, value] of Object.entries(record)) {
+        if (
+            re.test(key) &&
+            ["string", "number"].includes(typeof value) &&
+            String(value).trim()
+        ) {
+            return String(value).trim();
+        }
+    }
+    return "";
+};
+
+function collectEmployees(node, out = [], depth = 0) {
+    if (!node || depth > 7) return out;
+
+    if (typeof node === "string") {
+        const parsed = safeParse(node);
+        if (parsed) collectEmployees(parsed, out, depth + 1);
+        return out;
+    }
+
+    if (Array.isArray(node)) {
+        node.forEach(item => collectEmployees(item, out, depth + 1));
+        return out;
+    }
+
+    if (typeof node === "object") {
+        let wrapped = false;
+
+        for (const [key, value] of Object.entries(node)) {
+            if (/^\d{12,}$/.test(key) && Array.isArray(value)) {
+                value.forEach(record => {
+                    if (record && typeof record === "object") {
+                        out.push({ ...record, __id: key });
+                    }
+                });
+                wrapped = true;
+            }
+        }
+
+        if (wrapped) return out;
+
+        const keys = Object.keys(node);
+        if (
+            keys.some(key => /^(zoho.?id|record.?id|erecno)$/i.test(key)) &&
+            keys.some(key => /(first.?name|email|employee.?id)/i.test(key))
+        ) {
+            out.push(node);
+            return out;
+        }
+
+        Object.values(node).forEach(value =>
+            collectEmployees(value, out, depth + 1)
+        );
+    }
+
+    return out;
+}
+
+const personOf = record => ({
+    erecno: record.__id || pick(record, /^(zoho.?id|record.?id|erecno)$/i),
+    name:
+        [
+            pick(record, /^first.?name$/i),
+            pick(record, /^last.?name$/i)
+        ].filter(Boolean).join(" ").trim() ||
+        pick(record, /email/i) ||
+        "Unknown",
+    empId: pick(record, /^employee.?id$/i),
+    status: pick(record, /^employee.?status$/i),
+    locId: pick(record, /^location[._ ]?id$/i),
+    managerId: pick(record, /^reporting.?to[._ ]?id$/i),
+    managerName: pick(record, /^reporting.?to$/i)
+});
+
+const reportsToMe = person =>
+    (person.managerId && person.managerId === me.erecno) ||
+    (person.managerName &&
+        person.managerName.toLowerCase() === me.name.toLowerCase());
+
+async function callEmployees(params) {
+    lastEmpRes = params.searchParams
+        ? await callPeople(withQuery(EMPLOYEE_FORM_URL, params))
+        : await callPeople(EMPLOYEE_FORM_URL, params);
+
+    return lastEmpRes;
+}
+
+async function loadPeople() {
+    const isAdmin = CONFIG.ADMIN_ROLE_RE.test(me.roleName || "");
+    meIsAdmin = isAdmin;
+    peopleProblem = "";
+
+    let list = [];
+
+    try {
+        if (isAdmin) {
+            for (let start = 1; start <= CONFIG.MAX_EMPLOYEES; start += 200) {
+                const batch = collectEmployees(
+                    await callEmployees({ sIndex: start, limit: 200 })
+                ).map(personOf);
+
+                list.push(...batch);
+                if (batch.length < 200) break;
+            }
+        } else if (me.name) {
+            const name = me.name.replace(/'/g, "");
+
+            const found = collectEmployees(
+                await callEmployees({
+                    searchParams:
+                        `{searchField:'Reporting_To',searchOperator:'Is',searchText:'${name}'}`
+                })
+            ).map(personOf);
+
+            list = found.filter(person =>
+                (!person.managerId && !person.managerName) ||
+                reportsToMe(person)
+            );
+
+            if (!list.length) {
+                list = collectEmployees(
+                    await callEmployees({ sIndex: 1, limit: 200 })
+                ).map(personOf).filter(reportsToMe);
+            }
+        }
+    } catch (e) {
+        console.warn("The employee list could not be loaded:", e);
+        peopleProblem = e?.message || String(e);
+        list = [];
+    }
+
+    if (isAdmin && !list.length && !peopleProblem) {
+        peopleProblem = `Zoho answered: ${snippet(lastEmpRes)}`;
+    }
+
+    const seen = new Set([me.erecno]);
+    const counts = {};
+
+    list.forEach(person => {
+        const key = person.status || "(no status)";
+        counts[key] = (counts[key] || 0) + 1;
+    });
+
+    const received = list.length;
+
+    list = list
+        .filter(person =>
+            person.erecno &&
+            !seen.has(person.erecno) &&
+            !INACTIVE_RE.test(person.status) &&
+            seen.add(person.erecno)
+        )
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+    accessLevel = list.length
+        ? (isAdmin ? "admin" : "manager")
+        : "employee";
+
+    diagPeople =
+        `${received} received, ${list.length} shown. Statuses: ${JSON.stringify(counts)}`;
+
+    return list;
+}
+
+const nameOf = erecno =>
+    erecno === me.erecno
+        ? me.name
+        : (people.find(person => person.erecno === erecno) || {}).name ||
+          "this employee";
+
+function renderPicker() {
+    const box = $("employee-picker");
+
+    if (!people.length) {
+        if (meIsAdmin && peopleProblem) {
+            box.classList.remove("hidden");
+            $("picker-label").textContent = "All employees";
+            $("employee-select").innerHTML =
+                `<option>${escapeHtml(me.name)} (list not available)</option>`;
+            $("employee-select").disabled = true;
+            $("picker-note").style.color = "#be123c";
+            $("picker-note").textContent =
+                `The employee list could not be loaded. ${peopleProblem}`;
+        } else {
+            box.classList.add("hidden");
+        }
+        return;
+    }
+
+    $("picker-note").style.color = "";
+    box.classList.remove("hidden");
+    $("picker-label").textContent =
+        accessLevel === "admin" ? "All employees" : "My team";
+
+    const options = [
+        { erecno: me.erecno, name: `Myself (${me.name})` },
+        ...people
+    ];
+
+    if (!options.some(option => option.erecno === viewing)) {
+        options.splice(1, 0, {
+            erecno: viewing,
+            name: nameOf(viewing)
+        });
+    }
+
+    $("employee-select").innerHTML = options.map(option =>
+        `<option value="${escapeHtml(option.erecno)}" ${
+            option.erecno === viewing ? "selected" : ""
+        }>${escapeHtml(option.name)}</option>`
+    ).join("");
+
+    $("picker-note").textContent =
+        viewing === me.erecno
+            ? `${people.length} ${accessLevel === "admin" ? "employees" : "team members"} available`
+            : `Showing leave for ${nameOf(viewing)}`;
 }
 
 /* ---------- Load everything ---------- */
-async function loadAll() {
-    if (isLoading) return;
-    isLoading = true; $("refresh-btn").disabled = true;
-    showLoader("Loading your leave...");
-    try {
-        const today = new Date();
-        const year = today.getFullYear();
-        const yearEnd = new Date(year, 11, 31);
+async function fetchLeaveData(erecno, locId, today, yearEnd) {
+    Object.keys(diag).forEach(key => delete diag[key]);
+    diag.attempts = [];
 
-        const { erecno, name } = await resolveEmployee();
-        if (name) { const g = $("user-greeting"); g.textContent = `Hello ${name}!`; g.classList.add("visible"); }
+    const year = today.getFullYear();
+    const current = await loadBalanceAt(erecno, today);
 
-        const balance = await loadBalance(erecno);
-        const planned = await loadPlanned(balance.id, today, yearEnd);
-        const p = project(balance, planned, today);
-        console.log("Projection:", { balance, planned, p });
-
-        $("next-year").textContent = String(year + 1);
-        renderNotice(p, year); renderStats(balance, p, year); renderCarry(p);
-        renderTimeline(p); renderPlanned(planned, year); renderRule();
-    } catch (err) {
-        console.error("loadAll error:", err);
-        showToast(err?.message || "The leave details could not be loaded. Check the console.", "error", 6000);
-    } finally {
-        hideLoader(); isLoading = false; $("refresh-btn").disabled = false;
+    const monthEnds = [];
+    for (let month = today.getMonth(); month <= 11; month++) {
+        monthEnds.push({
+            month,
+            date: new Date(year, month + 1, 0)
+        });
     }
+
+    const [months, planned] = await Promise.all([
+        Promise.all(monthEnds.map(async month => ({
+            month: month.month,
+            balance: (await loadBalanceAt(erecno, month.date)).available
+        }))),
+        loadPlanned(erecno, locId, today, yearEnd).catch(error => {
+            console.warn("Leave requests failed:", error);
+            diag.leaveError = (error && error.message) || "unknown error";
+            return [];
+        })
+    ]);
+
+    const p = project(months, planned);
+    return {
+        current,
+        planned,
+        p,
+        diag: { ...diag, format: reportFormat }
+    };
 }
 
-$("refresh-btn").addEventListener("click", loadAll);
-ZOHO.embeddedApp.init().then(loadAll);
+async function loadAll(force = false) {
+    if (isLoading) return;
+
+    isLoading = true;
+    $("refresh-btn").disabled = true;
+    $("employee-select").disabled = true;
+    showLoader("Loading leave...");
+
+    const today = new Date();
+    const year = today.getFullYear();
+
+    try {
+        const yearEnd = new Date(year, 11, 31);
+
+        if (!me) {
+            me = await resolveEmployee();
+
+            if (me.name) {
+                const greeting = $("user-greeting");
+                greeting.textContent = `Hello ${me.name}!`;
+                greeting.classList.add("visible");
+            }
+
+            viewing = me.erecno;
+            people = await loadPeople();
+        }
+
+        renderPicker();
+
+        const key = `${viewing}|${today.toDateString()}`;
+        const hit = cache.get(key);
+        let data;
+        let updatedAt;
+
+        if (
+            !force &&
+            hit &&
+            Date.now() - hit.t < CONFIG.CACHE_MINUTES * 60000
+        ) {
+            data = hit.data;
+            updatedAt = hit.t;
+        } else {
+            const locId = viewing === me.erecno
+                ? me.locId
+                : ((people.find(person => person.erecno === viewing) || {}).locId || "");
+
+            data = await fetchLeaveData(viewing, locId, today, yearEnd);
+            updatedAt = Date.now();
+            cache.set(key, { t: updatedAt, data });
+        }
+
+        const own = viewing === me.erecno;
+        const who = own
+            ? "Your"
+            : `${nameOf(viewing).split(" ")[0]}'s`;
+
+        $("next-year").textContent = String(year + 1);
+
+        renderNotice(data.p, year, who);
+        renderStats(data.current, data.p, year);
+        renderCarry(data.p);
+        renderTimeline(data.p);
+        renderPlanned(data.planned, year, data.diag.leaveError);
+        // renderRule();
+        renderRefreshStatus(updatedAt);
+    } catch (error) {
+        console.error("loadAll error:", error);
+
+        const failedFor =
+            me && viewing !== me.erecno
+                ? nameOf(viewing)
+                : null;
+
+        showToast(
+            (failedFor ? `Leave for ${failedFor} could not be loaded: ` : "") +
+            (error?.message || "The leave details could not be loaded."),
+            "error",
+            8000
+        );
+
+        if (failedFor) viewing = me.erecno;
+    } finally {
+        hideLoader();
+        isLoading = false;
+        $("refresh-btn").disabled = false;
+        $("employee-select").disabled = false;
+
+        if (me) renderPicker();
+    }
+}
+function renderRefreshStatus(timestamp) {
+    const element = $("refresh-status");
+    if (!element || !timestamp) return;
+
+    const formatted = new Date(timestamp).toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short"
+    });
+
+    element.textContent = `Data last fetched: ${formatted}`;
+}
+
+$("refresh-btn").addEventListener("click", () => loadAll(true));
+
+$("employee-select").addEventListener("change", event => {
+    viewing = event.target.value;
+    loadAll();
+});
+
+ZOHO.embeddedApp.init().then(() => loadAll());
