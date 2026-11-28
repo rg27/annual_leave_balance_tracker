@@ -13,7 +13,7 @@ const CONFIG = {
     EMPLOYEE_ERECNO_OVERRIDE: ""
 };
 
-const WIDGET_VERSION = "v7";
+const WIDGET_VERSION = "v1.0.0";
 const BUILD = "build 6";
 const API_BASE = "https://people.zoho.com/people/api/v2/leavetracker";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
