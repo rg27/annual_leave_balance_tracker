@@ -15,7 +15,7 @@
    ZOHOPEOPLE.leave.READ  (add ZOHOPEOPLE.forms.READ for the employee lookup fallback).
 --------------------------------------------------------------- */
 const CONFIG = {
-    CONNECTION_NAME: "zohopeople_leave",   // name of the Connection created in Zoho People > Developer Space
+    CONNECTION_NAME: "peoplecf_2",   // name of the Connection created in Zoho People > Developer Space
     LEAVE_TYPE_RE: /annual/i,              // matches the leave type name, e.g. "Annual Leave"
     ACCRUAL_PER_MONTH: 2,                  // days credited on the 1st of each month
     CARRY_CAP: 10,                         // max days carried to next year

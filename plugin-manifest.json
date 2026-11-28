@@ -7,8 +7,8 @@
   "modules": {
     "widgets": [
       {
-        "location": "people.form.relatedlist",
-        "name": "Zoho People Extension",
+        "location": "people.service",
+        "name": "Annual Leave",
         "url": "/app/widget.html",
         "logo": ""
       }

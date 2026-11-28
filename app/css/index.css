@@ -139,3 +139,60 @@ body {
 @media (max-width: 700px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 420px) { .stats { grid-template-columns: minmax(0, 1fr); } .chart, .axis { gap: .25rem; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition: none !important; } }
+.ver-badge { position: absolute; top: .5rem; right: .75rem; font-size: .625rem; font-weight: 700; color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 9999px; padding: .0625rem .5rem; }
+
+/* ---------- Employee picker (admins and managers) ---------- */
+.picker { display: flex; flex-wrap: wrap; align-items: center; gap: .625rem; padding: .625rem .75rem; background: #f7faf8; border: 1px solid #e6eee9; border-radius: .875rem; }
+.picker-label { font-size: .75rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #065f46; white-space: nowrap; }
+.picker-select, .picker-search { height: 2.25rem; padding: .375rem .75rem; font: inherit; font-size: .8125rem; color: #0f172a; background: #fff; border: 1px solid #d3ddd8; border-radius: .625rem; min-width: 0; }
+.picker-select { flex: 1 1 14rem; max-width: 24rem; font-weight: 600; cursor: pointer; }
+.picker-search { flex: 0 1 11rem; }
+.picker-select:focus, .picker-search:focus { outline: none; border-color: #10b981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18); }
+.picker-select:disabled { opacity: .6; cursor: wait; }
+.picker-note { font-size: .75rem; color: #047857; font-weight: 600; }
+
+.diag { font-size: .6875rem; color: #475569; background: #f7faf8; border: 1px solid #e6eee9; border-radius: .75rem; padding: .5rem .75rem; }
+.diag summary { cursor: pointer; font-weight: 600; color: #065f46; }
+.diag pre { margin: .5rem 0 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.empty.error { color: #be123c; background: #fff1f2; border: 1px solid #fecdd3; text-align: left; }
+.diag button { margin-top: .5rem; font: inherit; font-weight: 600; color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: .5rem; padding: .25rem .75rem; cursor: pointer; }
+.accrual-note {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.625rem;
+  font-size: 0.6875rem;
+  color: #64748b;
+}
+
+.accrual-plus {
+  min-width: 2.25rem;
+  padding: 0.1875rem 0.5rem;
+  border-radius: 9999px;
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+  font-weight: 800;
+  text-align: center;
+}
+
+.year-end-summary {
+  margin-top: 0.625rem;
+  padding: 0.5rem 0.625rem;
+  border-radius: 0.5rem;
+  background: #ecfdf5;
+  color: #065f46;
+  font-size: 0.6875rem;
+  font-weight: 700;
+}
+
+.col.last .col-val {
+  color: #047857;
+}
+
+.refresh-status {
+  margin: -0.5rem 0 0;
+  font-size: 0.6875rem;
+  color: #64748b;
+  text-align: right;
+}
