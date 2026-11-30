@@ -14,7 +14,7 @@ const CONFIG = {
 };
 
 const WIDGET_VERSION = "v1.0.0";
-const BUILD = "build 6";
+const BUILD = "build 8";
 const API_BASE = "https://people.zoho.com/people/api/v2/leavetracker";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -603,6 +603,16 @@ async function v2Rows(dataSelect, yearStart, yearEnd) {
     return out;
 }
 
+/* ---------------------------------------------------------------
+   Leave requests of ONE employee.
+
+   Why every route is filtered by employee ID:
+   the Connection decides whose permissions Zoho uses. If it runs on an
+   admin's credentials, "MINE" means the ADMIN's leave, not the leave of
+   the person who opened the widget. So the widget asks for everything the
+   Connection may see and keeps only the rows that carry this employee's ID.
+   It never shows rows of somebody else.
+--------------------------------------------------------------- */
 async function fetchLeaveRows(erecno, yearStart, yearEnd) {
     const base = format => ({
         from_date: formatDate(yearStart, format),
@@ -613,7 +623,22 @@ async function fetchLeaveRows(erecno, yearStart, yearEnd) {
     const isOwn = !!me && String(erecno) === String(me.erecno);
     const admin = CONFIG.ADMIN_ROLE_RE.test((me && me.roleName) || "");
 
-    const only = rows => {
+    /* Keeps only this employee's rows: by exact ID, then by name.
+       trustIfUnknown: a route that is already limited to one person (MINE, own leave) is accepted
+       when the rows carry no employee information at all. */
+    const only = (rows, trustIfUnknown = false) => {
+        const hasWho = rows.some(row =>
+            row.employee && (row.employee.zoho_id || row.employee.name)
+        );
+
+        if (!hasWho && rows.length) {
+            diag.attempts.push(
+                `${rows.length} leave requests loaded without employee information` +
+                (trustIfUnknown ? ", accepted" : ", ignored")
+            );
+            return trustIfUnknown ? rows : [];
+        }
+
         const byId = rows.filter(row =>
             row.employee && String(row.employee.zoho_id) === String(erecno)
         );
@@ -637,46 +662,61 @@ async function fetchLeaveRows(erecno, yearStart, yearEnd) {
         return byName;
     };
 
-    if (isOwn && admin) {
-        try {
-            const rows = await allPages(format => ({
-                ...base(format),
-                data_select: "ALL"
-            }));
+    /* Everything the Connection may see for a data_select scope, cached for a few minutes. */
+    const visibleRows = async scope => {
+        const fresh =
+            allRowsCache &&
+            allRowsCache.scope === scope &&
+            allRowsCache.year === yearStart.getFullYear() &&
+            Date.now() - allRowsCache.t < CONFIG.CACHE_MINUTES * 60000;
 
-            const ownRows = only(rows);
-            if (ownRows.length) return ownRows;
+        if (fresh) return allRowsCache.rows;
 
-            diag.attempts.push(
-                "Admin ALL list returned no rows matched to the logged-in employee; trying MINE."
-            );
-        } catch (error) {
-            console.warn("Admin ALL request failed for own leave; trying MINE:", error);
-        }
+        const rows = await allPages(format => ({ ...base(format), data_select: scope }));
+        allRowsCache = {
+            t: Date.now(),
+            year: yearStart.getFullYear(),
+            scope,
+            rows
+        };
+        return rows;
+    };
 
-        try {
-            return await allPages(format => ({
-                ...base(format),
-                data_select: "MINE"
-            }));
-        } catch (error) {
-            console.warn("MINE request failed for admin self-view:", error);
-            return v2Rows(null, yearStart, yearEnd);
-        }
-    }
-
+    /* ---------- Own leave (admins and normal employees) ---------- */
     if (isOwn) {
+        let answered = false;       // true once one route has really answered, even with no leave for this employee
+
+        // 1) ALL = "all applicable data" for the account the Connection uses. Keep only my rows.
         try {
-            return await allPages(format => ({
-                ...base(format),
-                data_select: "MINE"
-            }));
+            const mine = only(await visibleRows("ALL"));
+            answered = true;
+            if (mine.length) return mine;
+            diag.attempts.push("ALL returned no leave for this employee; trying MINE.");
+        } catch (error) {
+            console.warn("ALL request failed for own leave; trying MINE:", error);
+        }
+
+        // 2) MINE. Rows of somebody else are dropped (that happens when the Connection runs as another user).
+        try {
+            const rows = await allPages(format => ({ ...base(format), data_select: "MINE" }));
+            const mine = only(rows, true);
+            answered = true;
+            if (mine.length || !rows.length) return mine;
+            diag.attempts.push("MINE returned leave of somebody else (the Connection may run as another user); trying the older API.");
         } catch (error) {
             console.warn("MINE request failed; trying the older leave records API:", error);
-            return v2Rows(null, yearStart, yearEnd);
+        }
+
+        // 3) The older leave records API, again keeping only my rows.
+        try {
+            return only(await v2Rows(null, yearStart, yearEnd), true);
+        } catch (error) {
+            if (answered) return [];        // an earlier route answered: there is simply no leave to show
+            throw error;
         }
     }
 
+    /* ---------- Another employee (admin or manager picked someone in the list) ---------- */
     if (!employeeFilterRefused) {
         try {
             const rows = await allPages(
@@ -693,27 +733,19 @@ async function fetchLeaveRows(erecno, yearStart, yearEnd) {
         }
     }
 
-    try {
-        if (
-            !allRowsCache ||
-            Date.now() - allRowsCache.t > CONFIG.CACHE_MINUTES * 60000 ||
-            allRowsCache.year !== yearStart.getFullYear()
-        ) {
-            allRowsCache = {
-                t: Date.now(),
-                year: yearStart.getFullYear(),
-                rows: await allPages(format => ({
-                    ...base(format),
-                    data_select: admin ? "ALL" : "SUBORDINATES"
-                }))
-            };
-        }
+    const scopes = admin ? ["ALL"] : ["ALL", "SUBORDINATES"];
 
-        return only(allRowsCache.rows);
-    } catch (error) {
-        console.warn("v3 list failed; trying the older leave records API:", error);
-        return only(await v2Rows(admin ? "ALL" : "SUB", yearStart, yearEnd));
+    for (const scope of scopes) {
+        try {
+            const mine = only(await visibleRows(scope));
+            if (mine.length || scope === scopes[scopes.length - 1]) return mine;
+        } catch (error) {
+            console.warn(`v3 ${scope} list failed:`, error);
+        }
     }
+
+    console.warn("v3 lists failed; trying the older leave records API.");
+    return only(await v2Rows(admin ? "ALL" : "SUB", yearStart, yearEnd));
 }
 
 async function loadHolidays(locId, yearStart, yearEnd) {
@@ -956,7 +988,7 @@ function project(months, planned) {
         plannedNote: "Days still ahead this year, holidays excluded",
         months,
         estimated,
-        carry: Math.max(0, Math.min(estimated, CONFIG.CARRY_CAP)),
+        carry: Math.min(estimated, CONFIG.CARRY_CAP),      // a negative balance carries over as it is
         expiring: Math.max(0, estimated - CONFIG.CARRY_CAP)
     };
 }
@@ -975,7 +1007,8 @@ function renderNotice(p, year, who = "Your") {
     } else if (p.estimated < 0) {
         notice.classList.add("error");
         notice.innerHTML =
-            `${WARN_ICON}<span>${who} projected balance on 31 Dec is ${fmt(p.estimated)} days.</span>`;
+            `${WARN_ICON}<span>${who} projected balance on 31 Dec is ${fmt(p.estimated)} days. ` +
+            `This negative balance will carry over to ${year + 1}.</span>`;
     } else {
         notice.classList.add("ok");
         notice.innerHTML =
@@ -999,7 +1032,12 @@ function renderStats(b, p, year) {
             `${fmt(p.approvedTotal)} approved · ${fmt(p.pendingTotal)} pending`
         ) +
         tile("", "Estimated on 31 Dec", fmt(p.estimated), "") +
-        tile("hero", `Carry over to ${year + 1}`, fmt(p.carry), `Maximum ${CONFIG.CARRY_CAP} days`);
+        tile(
+            p.carry < 0 ? "hero negative" : "hero",
+            `Carry over to ${year + 1}`,
+            fmt(p.carry),
+            p.carry < 0 ? "Negative balance carries over" : `Maximum ${CONFIG.CARRY_CAP} days`
+        );
 }
 function renderCarry(p) {
     const scale = Math.max(p.estimated, CONFIG.CARRY_CAP, 1);
@@ -1011,14 +1049,15 @@ function renderCarry(p) {
                 <span>Limit ${CONFIG.CARRY_CAP}</span>
             </div>
             <div class="meter" role="img" aria-label="${fmt(p.carry)} days carried, ${fmt(p.expiring)} days expiring">
-                <div class="carried" style="width:${(p.carry / scale) * 100}%"></div>
+                <div class="carried" style="width:${(Math.max(0, p.carry) / scale) * 100}%"></div>
                 <div class="lost" style="width:${(p.expiring / scale) * 100}%"></div>
             </div>
         </div>
         <div class="legend">
-            <span><i style="background:#10b981"></i>Carried over <b>${fmt(p.carry)}</b></span>
+            <span><i style="background:${p.carry < 0 ? "#f43f5e" : "#10b981"}"></i>Carried over <b${p.carry < 0 ? ' style="color:#be123c"' : ""}>${fmt(p.carry)}</b></span>
             <span><i style="background:#fcd34d"></i>Will expire <b>${fmt(p.expiring)}</b></span>
             <span>Estimated on 31 Dec <b>${fmt(p.estimated)}</b></span>
+            ${p.carry < 0 ? "<span>A negative balance carries over to next year.</span>" : ""}
         </div>`;
 }
 

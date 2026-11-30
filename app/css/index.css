@@ -196,3 +196,5 @@ body {
   color: #64748b;
   text-align: right;
 }
+
+.stat.hero.negative { background: linear-gradient(135deg, #f43f5e, #be123c); border-color: #be123c; box-shadow: 0 8px 18px -6px rgba(190, 18, 60, 0.5); }
