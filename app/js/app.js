@@ -14,7 +14,7 @@ const CONFIG = {
 };
 
 const WIDGET_VERSION = "v1.0.0";
-const BUILD = "build 8";
+const BUILD = "build 10";
 const API_BASE = "https://people.zoho.com/people/api/v2/leavetracker";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -264,12 +264,6 @@ const snippet = x => {
     }
 };
 
-const withQuery = (url, params) =>
-    url + (url.includes("?") ? "&" : "?") +
-    Object.entries(params)
-        .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
-        .join("&");
-
 function normalize(value, depth = 0) {
     if (depth > 4) return value;
 
@@ -328,8 +322,9 @@ async function callPeople(path, apiParams) {
 
         response = await ZOHO.People.API.invokeUrl(request);
     } catch (e) {
-        console.error("invokeUrl rejected:", e);
-        throw new Error(`The request to Zoho People failed: ${snippet(e?.message || e)}`);
+        const what = String(url).replace(/^https?:\/\/[^/]+\/(people\/)?api\//, "");
+        console.error(`invokeUrl rejected for ${what}:`, e, apiParams ? Object.keys(apiParams) : "");
+        throw new Error(`The request to Zoho People (${what}) failed: ${snippet(e?.message || e)}`);
     }
 
     return response;
@@ -418,6 +413,7 @@ async function resolveEmployee() {
     return {
         erecno: String(erecno),
         name: name || "",
+        empId: user ? (findByKey(user, /^emp.?id$/i) || "") : "",
         roleName: user ? (findByKey(user, /^role.?name$/i) || "") : "",
         locId: user ? (findByKey(user, /^loc.?id$/i) || "") : ""
     };
@@ -1279,18 +1275,35 @@ const personOf = record => ({
     status: pick(record, /^employee.?status$/i),
     locId: pick(record, /^location[._ ]?id$/i),
     managerId: pick(record, /^reporting.?to[._ ]?id$/i),
-    managerName: pick(record, /^reporting.?to$/i)
+    managerName: pick(record, /^reporting.?to$/i),
+    reportRefs: Object.entries(record)
+        .filter(([key, value]) => /report/i.test(key) && value !== null && value !== undefined && typeof value !== "object" && String(value).trim())
+        .map(([, value]) => String(value).trim())
 });
 
-const reportsToMe = person =>
-    (person.managerId && person.managerId === me.erecno) ||
-    (person.managerName &&
-        person.managerName.toLowerCase() === me.name.toLowerCase());
+/* Names are compared as a set of words, so "Jane Doe", "Doe Jane" and "Doe, Jane" are the same person. */
+const nameKey = text => String(text || "")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .sort()
+    .join(" ");
+
+const reportsToMe = person => {
+    const myName = nameKey(me.name);
+
+    return !!(
+        (person.managerId && person.managerId === me.erecno) ||
+        (person.reportRefs || []).some(ref =>
+            ref === me.erecno ||
+            (me.empId && ref.includes(me.empId)) ||
+            (myName && nameKey(ref) === myName)
+        )
+    );
+};
 
 async function callEmployees(params) {
-    lastEmpRes = params.searchParams
-        ? await callPeople(withQuery(EMPLOYEE_FORM_URL, params))
-        : await callPeople(EMPLOYEE_FORM_URL, params);
+    lastEmpRes = await callPeople(EMPLOYEE_FORM_URL, params);
 
     return lastEmpRes;
 }
@@ -1312,26 +1325,32 @@ async function loadPeople() {
                 list.push(...batch);
                 if (batch.length < 200) break;
             }
-        } else if (me.name) {
-            const name = me.name.replace(/'/g, "");
+        } else {
+            // A manager is anyone that other employees report to. Read the list the Connection may see
+            // and keep only the people whose "Reporting To" is this user.
+            const everyone = [];
 
-            const found = collectEmployees(
-                await callEmployees({
-                    searchParams:
-                        `{searchField:'Reporting_To',searchOperator:'Is',searchText:'${name}'}`
-                })
-            ).map(personOf);
+            for (let start = 1; start <= CONFIG.MAX_EMPLOYEES; start += 200) {
+                const batch = collectEmployees(
+                    await callEmployees({ sIndex: start, limit: 200 })
+                ).map(personOf);
 
-            list = found.filter(person =>
-                (!person.managerId && !person.managerName) ||
-                reportsToMe(person)
-            );
-
-            if (!list.length) {
-                list = collectEmployees(
-                    await callEmployees({ sIndex: 1, limit: 200 })
-                ).map(personOf).filter(reportsToMe);
+                everyone.push(...batch);
+                if (batch.length < 200) break;
             }
+
+            list = everyone.filter(reportsToMe);
+
+            console.info("Manager check:", {
+                me: { name: me.name, erecno: me.erecno, empId: me.empId },
+                employeesReceived: everyone.length,
+                withAReportingField: everyone.filter(person => person.reportRefs.length).length,
+                reportingToMe: list.length,
+                sampleReportingValues: everyone
+                    .filter(person => person.reportRefs.length)
+                    .slice(0, 3)
+                    .map(person => person.reportRefs)
+            });
         }
     } catch (e) {
         console.warn("The employee list could not be loaded:", e);
